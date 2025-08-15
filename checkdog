@@ -1,0 +1,150 @@
+#!/usr/bin/env python
+
+import argparse
+import logging
+import signal
+import subprocess
+import sys
+import time
+import shlex
+
+
+def sleep_with_poll(process, duration):
+    start_time = time.time()
+    while time.time() - start_time < duration:
+        if process.poll() is not None:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+# Configure logging
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s - %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[logging.StreamHandler(sys.stderr)],
+)
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Simple check wrapper for processes",
+        usage="%(prog)s [OPTIONS] -- COMMAND [ARGS...]",
+    )
+
+    parser.add_argument(
+        "--check",
+        required=True,
+        help='Check command and arguments (e.g., "ping -c 1 -W 3 www.baidu.com")',
+    )
+
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=30,
+        help="Check interval in seconds (default: 30)",
+    )
+
+    parser.add_argument(
+        "--initial-delay",
+        type=int,
+        default=60,
+        help="Delay before first check in seconds (default: 60)",
+    )
+
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress verbose logging",
+    )
+
+    parser.add_argument(
+        "--quiet-check",
+        action="store_true",
+        help="Suppress check logging",
+    )
+
+    parser.add_argument(
+        "rest", nargs=argparse.REMAINDER, help="Command to wrap and its arguments"
+    )
+
+    return parser.parse_args()
+
+
+def main() -> int:
+    parsed_args = parse_args()
+
+    if not parsed_args.rest:
+        logging.error("No command provided to wrap")
+        return -2
+
+    command_args = parsed_args.rest
+
+    if not parsed_args.quiet:
+        logging.info("Starting wrapped process: %s", " ".join(command_args))
+    try:
+        process_output = subprocess.DEVNULL if parsed_args.quiet else None
+        process = subprocess.Popen(
+            command_args,
+            stderr=process_output,
+            stdout=process_output,
+        )
+    except Exception:
+        logging.exception("Error starting process")
+        return -2
+
+    def terminate_process():
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+    # Signal handler for graceful shutdown
+    def signal_handler(signum, frame):
+        logging.info("Received signal %s, terminating wrapped process", signum)
+        terminate_process()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGINT, signal_handler)
+
+    logging.debug("Waiting %s seconds before first check", parsed_args.initial_delay)
+    if not sleep_with_poll(process, parsed_args.initial_delay):
+        logging.warning("Wrapped process exited during initial delay")
+        return process.returncode
+
+    check_output = subprocess.DEVNULL if parsed_args.quiet_check else None
+    try:
+        while True:
+            logging.debug("Starting check: %s", parsed_args.check)
+            check = subprocess.run(
+                shlex.split(parsed_args.check),
+                check=False,
+                stderr=check_output,
+                stdout=check_output,
+            )
+            logging.debug("Check completed with return code: %d", check.returncode)
+            if check.returncode != 0:
+                terminate_process()
+                return -1
+
+            logging.debug(
+                "Waiting %s seconds before the next check",
+                parsed_args.interval,
+            )
+            if not sleep_with_poll(process, parsed_args.interval):
+                logging.warning("Wrapped process exited during interval")
+                return process.returncode
+
+    except KeyboardInterrupt:
+        logging.info("Received interrupt, terminating wrapped process")
+        terminate_process()
+        return process.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
